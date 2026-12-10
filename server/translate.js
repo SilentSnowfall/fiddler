@@ -1079,7 +1079,7 @@
   }
   let currentDict = trnaslationData[lang]
 
-  const isSkipEle = (ele) => {
+  const __isSkipEleRaw = (ele) => {
     // Namespaced SVG tags (e.g. svg:svg) also have an SVGAnimatedString
     // className, so skip vectors before inspecting HTML class names.
     if (ele instanceof SVGElement) return true;
@@ -1123,19 +1123,30 @@
         return true;
       }
     }
-    if (
-      ele.textContent && 
-      (
-        /^\d+:\d+$/.test(ele.textContent)
-        || /^\d+\.\d+\.\d+$/.test(ele.textContent)
-        || /^\d+ \/ \d+$/.test(ele.textContent)
-        || /^(\d+)$/.test(ele.textContent)
-      )
-    ) return true
+    // NOTE: numeric-text guard moved to translate() — reading textContent
+    // on every ancestor during the parent-chain walk serializes large subtrees
+    // and made each click cost hundreds of milliseconds of main-thread time.
   }
+  const __skipCache = new Map();
+  // Per-flush memo: Angular re-renders share ancestors heavily across mutation
+  // records; without this the parent-chain walk dominates main-thread time.
+  const isSkipEle = (ele) => {
+    let v = __skipCache.get(ele);
+    if (v === undefined) {
+      v = __isSkipEleRaw(ele);
+      __skipCache.set(ele, v);
+    }
+    return v;
+  };
+  const __FE_ATTR_CHURN_RE = /^(class|style|id|href|src|tabindex|hidden|disabled|aria-hidden|ng-reflect-[\w-]*|cdk-[\w-]*)$/i;
   // Keep both the source and our last output. Observer records caused by our
   // writes must not replace the English source; application writes must do so.
   const translate = (node) => {
+    const __txt = node && node.textContent;
+    if (__txt && (/^\d+:\d+$/.test(__txt)
+      || /^\d+\.\d+\.\d+$/.test(__txt)
+      || /^\d+ \d+$/.test(__txt)
+      || /^(\d+)$/.test(__txt))) return;
     const value = node.textContent;
     let entry = node2keyword.get(node);
     if (entry && value === entry.translated) return;
@@ -1202,8 +1213,18 @@
       translate(node);
     }
   };
-  const observer = new MutationObserver((mutations) => {
+    let __fePendingMutations = [];
+  let __feFlushScheduled = false;
+  // Angular re-renders thousands of nodes per click; translating them inside
+  // the MutationObserver microtask blocks paint and makes the UI feel laggy.
+  // Batch the records and flush them on a macrotask instead.
+  const __feProcessMutations = (mutations) => {
+    __skipCache.clear();
+    if (mutations.length) {
+      // churn attributes (class/style/...) never carry translatable text
+    }
     for (const mutation of mutations) {
+      if (mutation.type === 'attributes' && __FE_ATTR_CHURN_RE.test(mutation.attributeName || '')) continue;
       if (isSkipped(mutation.target)) continue;
       if (mutation.type === 'childList') {
         for (const node of mutation.addedNodes) scan(node);
@@ -1220,6 +1241,17 @@
         const owner = node.nodeType === Node.ATTRIBUTE_NODE ? node.ownerElement : node;
         if (!owner?.isConnected) node2keyword.delete(node);
       }
+    }};
+  const observer = new MutationObserver((mutations) => {
+    __fePendingMutations.push(...mutations);
+    if (!__feFlushScheduled) {
+      __feFlushScheduled = true;
+      setTimeout(() => {
+        __feFlushScheduled = false;
+        const batch = __fePendingMutations;
+        __fePendingMutations = [];
+        __feProcessMutations(batch);
+      }, 40);
     }
   });
   document.addEventListener('keyup', async (e) => {
