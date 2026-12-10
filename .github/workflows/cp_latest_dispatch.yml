@@ -210,36 +210,6 @@ jobs:
           path: Yui/
           if-no-files-found: error
 
-  download-msojocs-server:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Set up Git
-        run: |
-          git init
-          git remote add origin https://github.com/msojocs/fiddler-everywhere-enhance.git
-          git config core.sparseCheckout true
-
-      - name: Configure sparse-checkout to download the server directory
-        run: |
-          Set-Content -Path ".git/info/sparse-checkout" -Value "server"
-          git pull origin main
-
-      - name: Move the downloaded directory to the target folder
-        run: |
-          New-Item -ItemType Directory -Path "msojocs" -Force
-          Move-Item -Path "server" -Destination "msojocs/"
-
-      - name: List files in the msojocs/server directory
-        run: Get-ChildItem -Path msojocs\server
-
-      - name: Upload msojocs folder as an artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: msojocs-patch
-          path: msojocs/
-          if-no-files-found: error
-
   download-fiddler-everywhere-windows:
     if: ${{ github.event.inputs.os-and-arch == 'Windows (x86_64)' }}
     runs-on: ubuntu-latest
@@ -376,7 +346,6 @@ jobs:
 
     needs:
       - download-Yui-patch
-      - download-msojocs-server
       - scrape_fe_version
       - download-fiddler-everywhere-windows
       - download-fiddler-everywhere-linux
@@ -390,17 +359,14 @@ jobs:
       patched-fe-name: ${{ steps.rename-fe.outputs.patched-fe-name }}
       
     steps:
+      - name: Checkout repository scripts
+        uses: actions/checkout@v6
+
       - name: Download Yukuhana-Patch
         uses: actions/download-artifact@v8
         with:
           name: Yui-patch
           path: Yui-patch
-
-      - name: Download msojocs-Server
-        uses: actions/download-artifact@v8
-        with:
-          name: msojocs-patch
-          path: msojocs-patch
 
       - name: Download FE
         uses: actions/download-artifact@v8
@@ -411,7 +377,7 @@ jobs:
       - name: List the contents of the downloaded artifacts
         run: |
           Get-ChildItem -Recurse Yui-patch
-          Get-ChildItem -Recurse msojocs-patch
+          Get-ChildItem -Recurse server
           Get-ChildItem -Recurse fe_app
 
       - name: Rename main FE folder
@@ -437,21 +403,55 @@ jobs:
             Write-Host "Yui-patch Folder not found"
           }
 
+      - name: Prepare Electron app directory
+        run: |
+          $resources = "FE/resources"
+          $appAsar = Join-Path $resources "app.asar"
+          $appDir = Join-Path $resources "app"
+          $unpackedDir = Join-Path $resources "app.asar.unpacked"
+
+          if (Test-Path $unpackedDir) {
+            New-Item -ItemType File -Path (Join-Path $unpackedDir "NOTICES-reporter.txt") -Force | Out-Null
+            Write-Host "Ensured NOTICES-reporter.txt exists"
+          }
+
+          if (Test-Path $appAsar) {
+            Write-Host "app.asar found; extracting to resources/app"
+            if (Test-Path $appDir) {
+              Remove-Item -Path $appDir -Recurse -Force
+            }
+            npx --yes @electron/asar extract $appAsar $appDir
+            if (-not (Test-Path (Join-Path $appDir "out/main.js"))) {
+              throw "app.asar extraction failed: resources/app/out/main.js not found"
+            }
+            Remove-Item -Path $appAsar -Force
+            Write-Host "app.asar extracted and removed"
+          } elseif (Test-Path (Join-Path $appDir "out/main.js")) {
+            Write-Host "resources/app already exists; skipping app.asar extraction"
+          } else {
+            throw "Neither resources/app.asar nor resources/app/out/main.js was found"
+          }
+
       - name: Copy Server Folder
         run: |
-          $source_server_folder = "msojocs-patch/server/file"
+          $source_server_folder = "server/file"
           $destination_server_folder = "FE/resources/app/out"
+          $target_server_folder = Join-Path $destination_server_folder "file"
 
-          if (Test-Path $source_server_folder) {
-            Copy-Item -Path $source_server_folder -Destination $destination_server_folder -Recurse
-          } else {
-            Write-Host "Source Server Folder not found"
+          if (-not (Test-Path $source_server_folder)) {
+            throw "Source server/file not found"
           }
+
+          if (Test-Path $target_server_folder) {
+            Remove-Item -LiteralPath $target_server_folder -Recurse -Force
+          }
+          Copy-Item -Path $source_server_folder -Destination $destination_server_folder -Recurse
+          Write-Host "Copied repository server/file to $target_server_folder"
 
       - name: Enable Chinese translation
         if: startsWith(env.PATCH_LANGUAGE, 'Yes')
         run: |
-          $translate_js = "msojocs-patch/server/translate.js"
+          $translate_js = "server/translate.js"
           $dest_translate = "FE/resources/app/out/translate.js"
 
           if (Test-Path $translate_js) {
@@ -463,20 +463,29 @@ jobs:
 
       - name: Set patch server port (in main.js of server)
         run: |
-          $source_index = "msojocs-patch/server/index.js"
-          $index_content = Get-Content -Path $source_index -Raw
+          $source_index = "server/index.js"
 
-          if (Test-Path $source_index) {
-            $index_content = $index_content -replace 'const port = \d+;', "const port = $env:PATCH_SERVER_PORT;"
-            Set-Content -Path $source_index -Value $index_content
-            Write-Host "Server port set to $env:PATCH_SERVER_PORT"
-          } else {
-            Write-Host "index.js (from server) not found"
+          if (-not (Test-Path $source_index)) {
+            throw "server/index.js not found"
           }
+
+          $index_content = Get-Content -Path $source_index -Raw
+          $port_pattern = 'const port = \d+;'
+          if (-not [regex]::IsMatch($index_content, $port_pattern)) {
+            throw "Could not find the port declaration in server/index.js"
+          }
+          $updated_content = $index_content -replace $port_pattern, "const port = $env:PATCH_SERVER_PORT;"
+          if ($updated_content -ne $index_content) {
+            Set-Content -Path $source_index -Value $updated_content -Encoding utf8NoBOM
+          }
+          Write-Host "Server port set to $env:PATCH_SERVER_PORT"
 
       - name: Set user credentials
         run: |
           $source_json = "FE/resources/app/out/file/identity.getfiddler.com/oauth/token.json"
+          if (-not (Test-Path $source_json)) {
+            throw "User credential template not found: $source_json"
+          }
           $main_content = Get-Content -Path $source_json -Raw | ConvertFrom-Json
 
           $main_content.user_info.email = $env:PATCH_USER_EMAIL
@@ -490,30 +499,39 @@ jobs:
       - name: Patch main.js to main.original.js
         run: |
           $source_main = "FE/resources/app/out/main.js"
-          $main_content = Get-Content -Path $source_main -Raw
-
           $new_main = "FE/resources/app/out/main.original.js"
 
-          $source_index = "msojocs-patch/server/index.js"
+          $source_index = "server/index.js"
+          if (-not (Test-Path $source_main)) {
+            throw "FE main.js not found: $source_main"
+          }
+          if (-not (Test-Path $source_index)) {
+            throw "server/index.js not found"
+          }
+
+          $main_content = Get-Content -Path $source_main -Raw
           $index_content = Get-Content -Path $source_index -Raw
-          
-          if ((Test-Path $source_main) -and (Test-Path $source_index)) {
-            Copy-Item -Path $source_main -Destination $new_main
+          Copy-Item -Path $source_main -Destination $new_main -Force
 
-            $appended_content = $index_content + $main_content
+          $appended_content = $index_content + $main_content
+          Set-Content -Path $source_main -Value $appended_content -Encoding utf8NoBOM
+          Write-Host "Prepended repository server/index.js to $source_main"
 
-            Set-Content -Path $source_main -Value $appended_content
-          } else {
-            Write-Host "Source main.js or index.js (from server) not found"
-          }
-
-      - name: Clean msojocs-patch
+      - name: Patch FE 8.x WebUi checks
         run: |
-          if (Test-Path msojocs-patch) {
-            Remove-Item -Path "msojocs-patch" -Recurse
-          } else {
-            Write-Host "msojocs-patch Folder not found"
+          $patchingVersion = $env:SCRAPED_VERSION
+          if ([string]::IsNullOrEmpty($patchingVersion) -or [version]$patchingVersion -lt [version]"8.0.0") {
+            Write-Host "FE version $patchingVersion is below 8.0.0; skipping backend integrity check patch"
+            exit 0
           }
+
+          $dll = "FE/resources/app/out/WebServer/Fiddler.WebUi.dll"
+          if (-not (Test-Path $dll)) {
+            throw "Fiddler.WebUi.dll not found at $dll"
+          }
+
+          python -m pip install --disable-pip-version-check --no-input dnfile
+          python "utils/patch_integrity_check.py" $dll
 
       - name: Rename FE 
         id: rename-fe
