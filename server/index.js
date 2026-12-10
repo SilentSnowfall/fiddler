@@ -238,11 +238,7 @@ const port = 5678;
           options.frame = false
           if (options.webPreferences) {
             options.webPreferences.devTools = true
-            const p = path.resolve(__dirname, './translate.js')
-            if (fs.existsSync(p)) {
-              // 如果存在translate.js文件，则使用它
-              options.webPreferences.preload = p
-            }
+            
           }
         }
         console.info('HookedBrowserWindow:', options)
@@ -250,7 +246,25 @@ const port = 5678;
 
       }
       // 使用修改后的选项调用原始构造函数
-      return new OriginalBrowserWindow(options);
+      const window = new OriginalBrowserWindow(options);
+      const translationPath = path.resolve(__dirname, './translate.js');
+      if (fs.existsSync(translationPath)) {
+        // 保留原生 preload（window.ipc 等）。翻译只需要 DOM，在隔离世界注入，不暴露 Node/Electron。
+        window.webContents.on('dom-ready', async () => {
+          try {
+            const { fileURLToPath } = require('url');
+            const url = window.webContents.getURL();
+            const appPage = path.resolve(__dirname, './WebServer/ClientApp/dist/index.html');
+            if (!url.startsWith('file:') || path.resolve(fileURLToPath(url)) !== appPage) return;
+            await window.webContents.executeJavaScriptInIsolatedWorld(1001, [{
+              code: fs.readFileSync(translationPath, 'utf8'),
+            }]);
+          } catch (error) {
+            console.error('Unable to load translation:', error);
+          }
+        });
+      }
+      return window;
     }
 
     // 复制原始构造函数的原型链并进行替换
@@ -387,6 +401,8 @@ const port = 5678;
     }
     if (host.includes('getfiddler.com')) {
       url.pathname = `/${host}${url.pathname}`
+    } else if (!/^\/(api|identity)\.getfiddler\.com/.test(url.pathname)) {
+      url.pathname = (/^\/(oauth|signout)/.test(url.pathname) ? '/identity.getfiddler.com' : '/api.getfiddler.com') + url.pathname
     }
     console.info('request header:', JSON.stringify(req.headers))
     // let body = '';

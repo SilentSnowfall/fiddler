@@ -535,6 +535,18 @@ jobs:
           python -m pip install --disable-pip-version-check --no-input dnfile
           python "utils/patch_integrity_check.py" $dll
 
+      - name: Patch FE 8.5 SDK guards
+        run: |
+          python -m pip install --disable-pip-version-check --no-input dnfile
+          foreach ($dll in @("FE/resources/app/out/WebServer/FiddlerBackendSDK.dll", "FE/resources/app.asar.unpacked/out/WebServer/FiddlerBackendSDK.dll")) {
+            if (Test-Path $dll) {
+              python "utils/patch_fe85_sdk.py" $dll
+            } else {
+              Write-Host "skip missing: $dll"
+            }
+          }
+
+
       - name: Rename FE 
         id: rename-fe
         run: |
